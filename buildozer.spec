@@ -6,13 +6,14 @@ source.dir = .
 source.include_exts = py,png,jpg,kv,ttf,json
 source.exclude_dirs = bin, .buildozer, venv, __pycache__, .git, .github
 # ملاحظة: service.py يجب أن يبقى مضمّنا (هو خدمة الإنذار)
-source.exclude_patterns = *.db, *.log
-version = 1.1
+source.exclude_patterns = *.db, *.log, license_tool.py
+version = 1.3
 
-# اختياري: ضع icon.png و presplash.png بجانب main.py ثم أزل التعليق
-# icon.filename = %(source.dir)s/icon.png
-# presplash.filename = %(source.dir)s/presplash.png
-# presplash.color = #0B0E16
+icon.filename = %(source.dir)s/icon.png
+icon.adaptive_foreground.filename = %(source.dir)s/icon_fg.png
+icon.adaptive_background.filename = %(source.dir)s/icon_bg.png
+presplash.filename = %(source.dir)s/presplash.png
+presplash.color = #0B0E16
 
 # android : مطلوبة لوحدة android.broadcast في service.py
 # arabic-reshaper / python-bidi==0.4.2 / six : عرض الحروف العربية (نقية بلا Rust)

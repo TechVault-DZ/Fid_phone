@@ -11,6 +11,7 @@
 """
 import json
 import os
+import threading
 import time
 
 from jnius import autoclass, cast
@@ -20,7 +21,9 @@ try:
 except Exception:
     BroadcastReceiver = None
 
-DIR = os.environ.get('ANDROID_PRIVATE', '.')
+# نفس المجلد الذي يستخدمه main.py (مهم عند التشغيل داخل Pydroid)
+DIR = (os.environ.get('ANDROID_PRIVATE')
+       or os.path.dirname(os.path.abspath(__file__)))
 CFG_FILE = os.path.join(DIR, 'config.json')
 STATE_FILE = os.path.join(DIR, 'state.json')
 F_STOP = os.path.join(DIR, 'stop.flag')
@@ -30,8 +33,11 @@ SMS_ACTION = 'android.provider.Telephony.SMS_RECEIVED'
 MAX_AGE_MS = 120 * 1000      # تجاهل الرسائل الأقدم من دقيقتين
 POLL_EVERY = 2.0             # ثوانٍ
 
-PythonService = autoclass('org.kivy.android.PythonService')
-ctx = PythonService.mService
+try:
+    PythonService = autoclass('org.kivy.android.PythonService')
+except Exception:          # Pydroid / بيئة بلا PythonService
+    PythonService = None
+ctx = None                 # يُحدَّد في run()
 Context = autoclass('android.content.Context')
 Uri = autoclass('android.net.Uri')
 AudioManager = autoclass('android.media.AudioManager')
@@ -110,6 +116,33 @@ def classify(body):
     return 'stop' if text.startswith('stop') else 'start'
 
 
+def alarm_duration():
+    """النسخة المجانية: مدة ثابتة. Pro: المدة التي اختارها المستخدم."""
+    try:
+        import licensing
+        if not licensing.is_pro():
+            return licensing.FREE_DURATION
+    except Exception:
+        return 60
+    return max(30, min(1800, int(load_cfg().get('duration', 120))))
+
+
+def allow_new_alarm():
+    """النسخة المجانية: عدد محدود من الإنذارات. Pro: بلا حد."""
+    try:
+        import licensing
+        if licensing.is_pro():
+            return True
+        if licensing.alarms_left() <= 0:
+            log('free alarms used up; activate Pro')
+            return False
+        licensing.register_alarm()
+        return True
+    except Exception as e:
+        log('allow_new_alarm', e)
+        return True
+
+
 # ---------------------------------------------------------------- alarm
 class Alarm(object):
     def __init__(self):
@@ -125,7 +158,7 @@ class Alarm(object):
         return self.player is not None
 
     def start(self):
-        dur = int(load_cfg().get('duration', 120))
+        dur = alarm_duration()
         self.end = time.time() + dur
         try:
             with open(F_RING, 'w') as f:
@@ -287,7 +320,28 @@ def on_sms(context, intent):
         log('on_sms', e)
 
 
-def main():
+def run(context=None, stop_event=None):
+    """حلقة الخدمة.
+    - داخل APK (Foreground Service): تُستدعى بدون معاملات.
+    - داخل Pydroid أو أي تشغيل مباشر: يمرّر التطبيق Activity و stop_event.
+    """
+    global ctx
+    if context is not None:
+        ctx = context
+    elif PythonService is not None:
+        ctx = PythonService.mService
+    if ctx is None:
+        raise RuntimeError('no Android context available')
+
+    # أعاد النظام تشغيل الخدمة بعد أن أوقف المستخدم الحماية: لا تعمل
+    if not load_cfg().get('enabled'):
+        log('protection is off, stopping service')
+        try:
+            ctx.stopSelf()
+        except Exception:
+            pass
+        return
+
     for f in (F_STOP, F_TEST, F_RING):
         remove(f)
     alarm = Alarm()
@@ -305,7 +359,7 @@ def main():
 
     log('service started')
     last_poll = 0.0
-    while True:
+    while not (stop_event is not None and stop_event.is_set()):
         time.sleep(0.5)
         try:
             now = time.time()
@@ -315,7 +369,8 @@ def main():
             while EVENTS:
                 ev = EVENTS.pop(0)
                 if ev == 'start':
-                    alarm.start()
+                    if alarm.active or allow_new_alarm():
+                        alarm.start()
                 else:
                     alarm.stop()
             if os.path.exists(F_TEST):
@@ -329,5 +384,38 @@ def main():
         except Exception as e:
             log('loop', e)
 
+    # خروج نظيف (وضع Pydroid)
+    alarm.stop()
+    try:
+        if receiver is not None:
+            receiver.stop()
+    except Exception:
+        pass
+    log('service stopped')
 
-main()
+
+# ---- تشغيل داخل نفس العملية (عند عدم وجود ServiceAlarm كما في Pydroid)
+_inproc = {'thread': None, 'stop': None}
+
+
+def start_inprocess(context):
+    t = _inproc['thread']
+    if t is not None and t.is_alive():
+        return
+    ev = threading.Event()
+    th = threading.Thread(target=run, args=(context, ev), daemon=True)
+    _inproc['stop'], _inproc['thread'] = ev, th
+    th.start()
+
+
+def stop_inprocess():
+    if _inproc['stop'] is not None:
+        _inproc['stop'].set()
+    _inproc['thread'] = None
+
+
+# داخل APK تُشغّل p4a هذا الملف كخدمة وتضبط PYTHON_SERVICE_ARGUMENT.
+# عند الاستيراد من main.py (Pydroid) لا يبدأ شيء تلقائيا.
+if (os.environ.get('PYTHON_SERVICE_ARGUMENT') is not None
+        or __name__ == '__main__'):
+    run()
