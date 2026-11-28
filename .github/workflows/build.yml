@@ -43,6 +43,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install buildozer "cython<3" virtualenv setuptools
 
+      # مفتاح توقيع ثابت: يحافظ على معرّف الجهاز (UID) ومفاتيح Pro بين الإصدارات.
+      # أنشئه مرة واحدة وضعه في GitHub: Settings > Secrets and variables > Actions
+      # > New repository secret باسم DEBUG_KEYSTORE_B64 وقيمته نص base64 للملف.
+      #   keytool -genkey -keystore debug.keystore -storepass android \
+      #     -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+      #     -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      #   base64 -w0 debug.keystore
+      - name: Restore fixed signing key
+        env:
+          KS_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Using the fixed signing key from DEBUG_KEYSTORE_B64"
+          else
+            echo "::warning::DEBUG_KEYSTORE_B64 is missing: this APK is signed with a NEW random key, so device UIDs and issued Pro keys will change."
+          fi
+
       - name: Check required files
         run: |
           for f in main.py service.py buildozer.spec; do
