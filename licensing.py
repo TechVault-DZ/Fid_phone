@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from urllib.parse import quote
 
@@ -49,7 +50,16 @@ def _android_context():
     return autoclass('org.kivy.android.PythonService').mService
 
 
+_dev_cache = {}
+
+
 def _raw_device_id():
+    if 'v' not in _dev_cache:
+        _dev_cache['v'] = _raw_device_id_uncached()
+    return _dev_cache['v']
+
+
+def _raw_device_id_uncached():
     """ANDROID_ID إن وُجد، وإلا معرّف عشوائي يُحفظ محليا."""
     try:
         from jnius import autoclass
@@ -90,6 +100,55 @@ def normalize_uid(text):
 
 def message_for(uid):
     return b'FMP1|PRO|' + normalize_uid(uid).encode()
+
+
+# ---------------------------------------------------------------- mirror
+# نسخة احتياطية خارج بيانات التطبيق: Android/media/<الحزمة>/
+# "مسح البيانات" يحذف مجلد التطبيق الداخلي فقط، فيبقى الترخيص وعدّاد الإنذارات.
+_mirror_cache = {'dir': None, 'tried': 0.0}
+
+
+def _mirror_dir():
+    if _mirror_cache['dir']:
+        return _mirror_cache['dir']
+    now = time.time()
+    if now - _mirror_cache['tried'] < 30:
+        return None
+    _mirror_cache['tried'] = now
+    try:
+        from jnius import autoclass
+        pkg = _android_context().getPackageName()
+        root = autoclass('android.os.Environment') \
+            .getExternalStorageDirectory().getAbsolutePath()
+        d = os.path.join(root, 'Android', 'media', pkg)
+        os.makedirs(d, exist_ok=True)
+        _mirror_cache['dir'] = d
+        return d
+    except Exception:
+        return None
+
+
+def _mirror_read(name):
+    d = _mirror_dir()
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, name), 'r', encoding='utf-8') as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def _mirror_write(name, text):
+    d = _mirror_dir()
+    if not d:
+        return False
+    try:
+        with open(os.path.join(d, name), 'w', encoding='utf-8') as f:
+            f.write(text)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- keys
@@ -138,13 +197,30 @@ def activate(key_text):
     if not verify_key(key_text):
         return False
     sig = parse_key(key_text)
+    data = json.dumps({'key': format_key(sig)})
     try:
         with open(LICENSE_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'key': format_key(sig)}, f)
+            f.write(data)
     except Exception:
         return False
+    _mirror_write('.fmp.lic', data)
     _cache['sig'] = None
     return True
+
+
+def _restore_license():
+    """بعد مسح البيانات: أعد الترخيص من النسخة الاحتياطية إن كان صالحا لهذا الجهاز."""
+    t = _mirror_read('.fmp.lic')
+    if not t:
+        return False
+    try:
+        if not verify_key(json.loads(t).get('key', '')):
+            return False
+        with open(LICENSE_FILE, 'w', encoding='utf-8') as f:
+            f.write(t)
+        return True
+    except Exception:
+        return False
 
 
 def is_pro():
@@ -153,6 +229,8 @@ def is_pro():
         st = os.stat(LICENSE_FILE)
         sig = (st.st_mtime_ns, st.st_size)
     except OSError:
+        if _restore_license():
+            return is_pro()
         _cache['sig'] = None
         _cache['val'] = False
         return False
@@ -183,17 +261,45 @@ def _alarm_sig(n):
         ('FMP1A|%s|%d' % (_raw_device_id(), n)).encode()).hexdigest()[:16]
 
 
+def _parse_count(text):
+    d = json.loads(text)
+    n = int(d.get('used', 0))
+    if n and d.get('sig') != _alarm_sig(n):
+        return FREE_ALARMS            # ملف معدَّل يدويا
+    return max(0, n)
+
+
+def _write_count(n):
+    data = json.dumps({'used': n, 'sig': _alarm_sig(n)})
+    try:
+        with open(ALARMS_FILE, 'w') as f:
+            f.write(data)
+    except Exception:
+        pass
+    _mirror_write('.fmp.cnt', data)
+
+
 def alarms_used():
-    """عدد الإنذارات المستهلكة. ملف معدَّل يدويا يُعدّ استهلاكا كاملا."""
+    """عدد الإنذارات المستهلكة = الأكبر بين النسخة المحلية والاحتياطية."""
     try:
         with open(ALARMS_FILE, 'r') as f:
-            d = json.load(f)
-        n = int(d.get('used', 0))
-        if n and d.get('sig') != _alarm_sig(n):
-            return FREE_ALARMS
-        return max(0, n)
+            local = _parse_count(f.read())
+    except FileNotFoundError:
+        local = 0                     # بعد مسح البيانات أو أول تشغيل
     except Exception:
-        return 0
+        local = FREE_ALARMS           # ملف تالف
+    t = _mirror_read('.fmp.cnt')
+    mirror = 0
+    if t is not None:
+        try:
+            mirror = _parse_count(t)
+        except Exception:
+            mirror = FREE_ALARMS
+    n = max(local, mirror)
+    if n and (local != n or (t is not None and mirror != n)
+              or (t is None and _mirror_dir())):
+        _write_count(n)               # أعد مزامنة النسختين
+    return n
 
 
 def alarms_left():
@@ -201,9 +307,4 @@ def alarms_left():
 
 
 def register_alarm():
-    n = alarms_used() + 1
-    try:
-        with open(ALARMS_FILE, 'w') as f:
-            json.dump({'used': n, 'sig': _alarm_sig(n)}, f)
-    except Exception:
-        pass
+    _write_count(alarms_used() + 1)

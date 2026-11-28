@@ -422,8 +422,12 @@ def ask_permissions():
     from jnius import autoclass
     act = activity()
     perms = list(SMS_PERMS)
-    if autoclass('android.os.Build$VERSION').SDK_INT >= 33:
+    sdk = autoclass('android.os.Build$VERSION').SDK_INT
+    if sdk >= 33:
         perms.append('android.permission.POST_NOTIFICATIONS')
+    if sdk <= 29:   # needed for the license backup folder on old Android
+        perms += ['android.permission.WRITE_EXTERNAL_STORAGE',
+                  'android.permission.READ_EXTERNAL_STORAGE']
     missing = [p for p in perms if act.checkSelfPermission(p) != 0]
     if missing:
         act.requestPermissions(missing, 1)
